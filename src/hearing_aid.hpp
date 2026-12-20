@@ -36,6 +36,27 @@ constexpr uint32_t audio_sdu_gap_timeout_ticks = 500;
 // BLE link rather than leaving the aid without a usable audio transport.
 constexpr uint32_t l2cap_close_stuck_timeout_ticks = 1000;
 
+// After an ACP «Start» or «Stop» write, the aid must answer with an
+// AudioStatusPoint notification. If that never arrives (lost notification,
+// aid busy, or an aid that answers slowly) the state machine would otherwise
+// sit in Start/Stop forever with no audio. Recover with a fresh CoC instead.
+constexpr uint32_t acp_response_timeout_ticks = 1500;
+
+// Back-off before re-sending «Start» after the aid rejects it or the write
+// fails, so a refusing aid is not hammered every millisecond.
+constexpr uint32_t acp_start_retry_delay_ticks = 1000;
+
+// Consecutive rejected/failed starts before rebuilding the audio channel.
+constexpr uint8_t acp_start_max_failures = 3;
+
+// Unsent SDUs allowed to queue before the oldest are dropped. The encoder
+// ring holds 8, and each SDU is 20 ms of audio.
+constexpr uint32_t max_backlog_sdus = 3;
+
+// How long the aid may hold L2CAP credits at zero before the stream is
+// restarted. 1 ms ticks.
+constexpr uint32_t zero_credit_timeout_ticks = 300;
+
 enum class Side  {Left = 0, Right = 1};
 enum class Mode  {Mono = 0, Binaural = 1};
 enum class Codec {G722_16, G722_24};
@@ -247,6 +268,12 @@ private:
     uint32_t audio_tx_pending_ticks = 0U;
     uint32_t audio_sdu_gap_ticks = 0U;
     uint32_t l2cap_close_ticks = 0U;
+    uint32_t acp_wait_ticks = 0U;
+    uint32_t start_retry_delay_ticks = 0U;
+    uint8_t start_failures = 0U;
+    uint32_t zero_credit_ticks = 0U;
+    uint32_t dropped_sdus = 0U;
+    uint32_t drop_log_ticks = 0U;
 
     bool stop_request_from_other = false;
 
@@ -281,6 +308,7 @@ private:
     void send_acp_status(uint8_t status);
     void send_volume(int8_t volume);
     void close_l2cap_for_recovery();
+    void on_start_failed();
     void disconnect();
     void reset();
     const char* get_side_str();
