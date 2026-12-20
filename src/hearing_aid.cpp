@@ -186,6 +186,10 @@ void HearingAid::process()
                 }
                 ha->cached = true;
                 ha->process_state = Audio;
+                if (ha->other && ha->other->is_connected()
+                    && ha->other->process_state == Audio) {
+                    ha->other->send_acp_status(ACPStatus::other_connected);
+                }
                 if (ha->other && ha->other->is_streaming()) {
                     ha->other->stop_request_from_other = true;
                 }
@@ -428,7 +432,8 @@ void HearingAid::on_disconnected(hci_con_handle_t handle, uint8_t status, uint8_
         asha_audio_set_encoding_enabled(false);
         asha_audio_request_stream_reset();
     }
-    if (ha->other && ha->other->is_streaming()) {
+    if (ha->other && ha->other->is_connected()
+        && ha->other->process_state == ProcessState::Audio) {
         ha->other->send_acp_status(ACPStatus::other_disconnected);
     }
     ha->process_state = ProcessState::Disconnect;
@@ -909,17 +914,23 @@ void HearingAid::handle_acp_write(PACKET_HANDLER_PARAMS)
             add_event_to_buffer(ha->conn_id, EventPacket(ev_type, StatusType::ATTStatus, att_status));
             bool const was_stopping = ha->audio_state == AudioState::Stop;
             ha->audio_state = AudioState::Ready;
-            if (was_stopping && (!ha->other || !ha->other->is_streaming())) {
-                asha_audio_set_encoding_enabled(false);
-                asha_audio_request_stream_reset();
+            ha->acp_wait_ticks = 0U;
+            if (was_stopping) {
+                // The stop is finished as far as we are concerned. Leaving
+                // this set would block the other side from ever restarting.
+                ha->stop_request_from_other = false;
+                if (!ha->other || !ha->other->is_streaming()) {
+                    asha_audio_set_encoding_enabled(false);
+                    asha_audio_request_stream_reset();
+                }
+            } else {
+                ha->on_start_failed();
             }
         } else {
+            // A stream stop is not a disconnect. The previous code sent
+            // «Status: other disconnected» to the partner here, which some
+            // binaural sets latch onto and never undo on the next «Start».
             add_event_to_buffer(ha->conn_id, EventPacket(ev_type));
-            if (ha->audio_state == AudioState::Stop) {
-                if (ha->other && ha->other->is_streaming()) {
-                    ha->other->send_acp_status(ACPStatus::other_disconnected);
-                }
-            }
         }
     }
 }
@@ -1013,6 +1024,9 @@ void HearingAid::handle_l2cap_cbm(PACKET_HANDLER_PARAMS)
             ha->audio_tx_pending_ticks = 0U;
             ha->audio_sdu_gap_ticks = 0U;
             ha->l2cap_close_ticks = 0U;
+            ha->acp_wait_ticks = 0U;
+            ha->start_retry_delay_ticks = 0U;
+            ha->stop_request_from_other = false;
             ha->audio_state = AudioState::AudioUnset;
             // Keep the ACL connection, then create a fresh CoC with the
             // existing PSM and service discovery data.
@@ -1098,6 +1112,8 @@ void HearingAid::handle_gatt_notification(PACKET_HANDLER_PARAMS)
                         add_event_to_buffer(ha->conn_id, EventPacket(EventType::ASPStart));
                         bool const other_streaming = ha->other && ha->other->is_streaming();
                         ha->audio_state = AudioState::Streaming;
+                        ha->acp_wait_ticks = 0U;
+                        ha->start_failures = 0U;
                         ha->audio_start_index = asha_audio_get_write_index() + (other_streaming ? 1u : 0u);
                         asha_audio_set_encode_mono(!other_streaming);
                         if (!other_streaming) {
@@ -1114,21 +1130,28 @@ void HearingAid::handle_gatt_notification(PACKET_HANDLER_PARAMS)
 
                         ha->stop_request_from_other = false;
                         ha->audio_state = AudioState::Ready;
+                        ha->acp_wait_ticks = 0U;
                         if (!ha->other || !ha->other->is_streaming()) {
                             asha_audio_set_encoding_enabled(false);
                             asha_audio_request_stream_reset();
                         }
                     }
                     break;
-                case ASPStatus::unkown_command:
-                case ASPStatus::illegal_params:
-                    add_event_to_buffer(ha->conn_id, err_ev_pkt);
-                    break;
                 default:
-                    //LOG_ERROR("%s: ASP: Unknown command", ha->get_side_str());
-                    //LOG_ERROR("%s: ASP: Illegal parameters", ha->get_side_str());
-                    //LOG_ERROR("%s: ASP: Unknown status: %d", ha->get_side_str(), asp_status);
+                    // unknown_command, illegal_params or an unknown status.
+                    // Previously only logged, which left the aid parked in
+                    // Start or Stop forever: silent until a manual restart.
                     add_event_to_buffer(ha->conn_id, err_ev_pkt);
+                    if (ha->audio_state == AudioState::Start) {
+                        short_log(ha->conn_id, "ASP start rejected: %d", (int)asp_status);
+                        ha->audio_state = AudioState::Ready;
+                        ha->acp_wait_ticks = 0U;
+                        ha->on_start_failed();
+                    } else if (ha->audio_state == AudioState::Stop) {
+                        // The aid's stream state is unknown; rebuild the channel.
+                        short_log(ha->conn_id, "ASP stop rejected: %d", (int)asp_status);
+                        ha->close_l2cap_for_recovery();
+                    }
                     break;
             }
         } else if (val_handle == ha->services.mfi.battery.value_handle) {
@@ -1179,6 +1202,15 @@ bool HearingAid::process_audio()
         ha->credits = l2cap_cbm_available_credits(ha->cid);
         switch (ha->audio_state) {
             case AudioState::Ready:
+                // A stop request only means something to a streaming aid. A
+                // leftover flag on an idle aid blocks its partner's Ready gate
+                // below forever, so neither side ever restarts.
+                ha->stop_request_from_other = false;
+                // Back off after a rejected or failed «Start».
+                if (ha->start_retry_delay_ticks > 0) {
+                    --ha->start_retry_delay_ticks;
+                    break;
+                }
                 // After a zero-credit stop, wait up to the cooldown window for
                 // credits to fully replenish before restarting; starting at low
                 // credit counts immediately re-drains and produces audible
@@ -1286,8 +1318,33 @@ bool HearingAid::process_audio()
                         // add_event_to_buffer(ha->conn_id, )
                         ha->first_audio_send = false;
                     }
+                    // Report dropped SDUs at most once a second.
+                    if (ha->dropped_sdus && ++ha->drop_log_ticks >= 1000) {
+                        short_log(ha->conn_id, "Dropped %lu SDUs",
+                                  (unsigned long)ha->dropped_sdus);
+                        ha->dropped_sdus = 0U;
+                        ha->drop_log_ticks = 0U;
+                    }
                     if (ha->curr_read_index < w_index) {
+                        // Behind the encoder: skip to the newest SDU instead of
+                        // stopping both aids. Every SDU index is a fixed slot in
+                        // time, so skipping keeps this side aligned with the
+                        // other one, and the sequence byte shows the aid the gap
+                        // (Android also drops packets when congested). Before,
+                        // one late packet cost a full stop/start on both sides.
+                        if (w_index - ha->curr_read_index > max_backlog_sdus) {
+                            ha->dropped_sdus += (w_index - 1u) - ha->curr_read_index;
+                            ha->curr_read_index = w_index - 1u;
+                        }
                         if (ha->credits == 0) {
+                            // The aid returns credits as it plays. A brief
+                            // zero is normal for aids that return them in
+                            // batches, so wait (dropping late SDUs above)
+                            // and only restart if it stays at zero.
+                            if (++ha->zero_credit_ticks < zero_credit_timeout_ticks) {
+                                break;
+                            }
+                            ha->zero_credit_ticks = 0U;
                             short_log(ha->conn_id, "%s", "Zero credits");
                             // Wait long enough for a slow aid to replenish before
                             // attempting to restart; see the Ready branch above.
@@ -1298,15 +1355,7 @@ bool HearingAid::process_audio()
                             ha->send_acp_stop();
                             break;
                         }
-                        // Restart stream if starting to fall behind
-                        if (w_index - ha->curr_read_index >= 2) {
-                            short_log(ha->conn_id, "%s", "Stream fell behind: restart");
-                            if (ha->other && ha->other->is_streaming()) {
-                                ha->other->stop_request_from_other = true;
-                            }
-                            ha->send_acp_stop();
-                            break;
-                        }
+                        ha->zero_credit_ticks = 0U;
 
                         enum AshaAudioSide audio_side = ha->rop.side() == Side::Left ? AshaAudioSide::AudioLeft
                                                                                      : AshaAudioSide::AudioRight;
@@ -1335,6 +1384,24 @@ bool HearingAid::process_audio()
                         send_enc_times = true;
 #endif
                     }
+                }
+                break;
+            case AudioState::Start:
+            case AudioState::Start | AudioState::AudioBusy:
+            case AudioState::Stop:
+            case AudioState::Stop | AudioState::AudioBusy:
+                // Waiting for the aid's AudioStatusPoint reply. Without a
+                // timeout a lost or missing notification leaves the aid
+                // silent until the user restarts audio or the adapter.
+                if (++ha->acp_wait_ticks >= acp_response_timeout_ticks) {
+                    bool const was_start = (ha->audio_state & AudioState::Start) != 0;
+                    short_log(ha->conn_id, "ASP %s t/o, new L2CAP",
+                              was_start ? "start" : "stop");
+                    ha->acp_wait_ticks = 0U;
+                    if (ha->other && ha->other->is_streaming()) {
+                        ha->other->stop_request_from_other = true;
+                    }
+                    ha->close_l2cap_for_recovery();
                 }
                 break;
             default:
@@ -1481,11 +1548,18 @@ void HearingAid::send_acp_start()
 
     audio_state = AudioState::Start;
     audio_sdu_gap_ticks = 0U;
+    acp_wait_ticks = 0U;
+    zero_credit_ticks = 0U;
     acp_cmd_packet[0] = ACPOpCode::start; // Opcode
     acp_cmd_packet[1] = 1u; // G.722 codec at 16KHz
     acp_cmd_packet[2] = 0u; // Unkown audio type
     acp_cmd_packet[3] = (uint8_t)curr_vol; // Volume
-    acp_cmd_packet[4] = (other && other->is_streaming()) ? 1 : 0; // Otherstate
+    // ASHA spec: otherstate is 1 when the other side of the binaural set is
+    // *connected*. Sending "is streaming" here meant that when audio resumed
+    // and both sides were started in the same tick, each aid was told its
+    // partner was gone, and a binaural set could leave one side silent.
+    acp_cmd_packet[4] = (other && other->is_connected()
+                         && other->process_state == ProcessState::Audio) ? 1 : 0; // Otherstate
 
     uint8_t res = gatt_client_write_value_of_characteristic(&HearingAid::handle_acp_write, 
                                                             conn_handle, 
@@ -1495,6 +1569,8 @@ void HearingAid::send_acp_start()
     if (res != ERROR_CODE_SUCCESS) {
         //LOG_ERROR("%s: ACP Write: Start error %s", get_side_str(), bt_err_str(res));
         add_event_to_buffer(conn_id, EventPacket(EventType::ACPStart, StatusType::BtstackStatus, res));
+        // Local BTstack refusal (usually a GATT op still in flight) is
+        // transient: keep the original immediate retry from Ready.
         audio_state = AudioState::Ready;
     }
 }
@@ -1505,6 +1581,7 @@ void HearingAid::send_acp_stop()
 
     audio_state = AudioState::Stop;
     audio_sdu_gap_ticks = 0U;
+    acp_wait_ticks = 0U;
     acp_cmd_packet[0] = ACPOpCode::stop;
     uint8_t res = gatt_client_write_value_of_characteristic(&HearingAid::handle_acp_write,
                                                             conn_handle,
@@ -1565,6 +1642,10 @@ void HearingAid::close_l2cap_for_recovery()
     audio_tx_pending_ticks = 0U;
     audio_sdu_gap_ticks = 0U;
     l2cap_close_ticks = 0U;
+    acp_wait_ticks = 0U;
+    start_retry_delay_ticks = 0U;
+    start_failures = 0U;
+    stop_request_from_other = false;
     process_state = ProcessState::CloseL2CAP;
 
     uint8_t const result = l2cap_disconnect(cid);
@@ -1576,6 +1657,17 @@ void HearingAid::close_l2cap_for_recovery()
     // the ACL reconnect is the only recovery path.
     short_log(conn_id, "L2CAP close err: 0x%02X", (unsigned)result);
     disconnect();
+}
+
+void HearingAid::on_start_failed()
+{
+    // Caller has already returned audio_state to Ready.
+    if (++start_failures >= acp_start_max_failures) {
+        comm::short_log(conn_id, "%s", "Start fails, new L2CAP");
+        close_l2cap_for_recovery();
+        return;
+    }
+    start_retry_delay_ticks = acp_start_retry_delay_ticks;
 }
 
 void HearingAid::disconnect()
@@ -1612,6 +1704,12 @@ void HearingAid::reset()
     audio_tx_pending_ticks = 0U;
     audio_sdu_gap_ticks = 0U;
     l2cap_close_ticks = 0U;
+    acp_wait_ticks = 0U;
+    start_retry_delay_ticks = 0U;
+    start_failures = 0U;
+    zero_credit_ticks = 0U;
+    dropped_sdus = 0U;
+    drop_log_ticks = 0U;
     stop_request_from_other = false;
 
     if (!cached) {
